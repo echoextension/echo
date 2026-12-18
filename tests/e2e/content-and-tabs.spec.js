@@ -165,3 +165,54 @@ test('creates ordered adjacent tabs, tracks a move, and activates the left tab o
   await extension.serviceWorker.evaluate(id => chrome.tabs.remove(id), third.id);
   await expect.poll(() => activeTabUrl(extension)).toBe(baseUrl);
 });
+
+test('activates C rather than opener A when closing rightmost tab D in A-B-C-D', async ({
+  extension,
+  fixtureServer
+}, testInfo) => {
+  const urlA = fixtureServer.url('/fixture/close-rightmost-a', `${testInfo.testId}-a`);
+  const urlB = fixtureServer.url('/fixture/close-rightmost-b', `${testInfo.testId}-b`);
+  const urlC = fixtureServer.url('/fixture/close-rightmost-c', `${testInfo.testId}-c`);
+  const urlD = fixtureServer.url('/fixture/close-rightmost-d', `${testInfo.testId}-d`);
+
+  await extension.setStorage('sync', {
+    closeTabActivate: 'left',
+    newTabOrder: 'ordered',
+    newTabPosition: 'afterCurrent'
+  });
+
+  await extension.anchorPage.goto(urlA);
+  await extension.anchorPage.evaluate(({ urlB, urlC, urlD }) => {
+    document.body.innerHTML = `
+      <a id="open-b" href="${urlB}" target="_blank">B</a>
+      <a id="open-c" href="${urlC}" target="_blank">C</a>
+      <a id="open-d" href="${urlD}" target="_blank">D</a>
+    `;
+  }, { urlB, urlC, urlD });
+
+  const [pageB] = await Promise.all([extension.context.waitForEvent('page'), extension.anchorPage.click('#open-b')]);
+  await pageB.waitForLoadState('domcontentloaded');
+  await extension.anchorPage.bringToFront();
+  const [pageC] = await Promise.all([extension.context.waitForEvent('page'), extension.anchorPage.click('#open-c')]);
+  await pageC.waitForLoadState('domcontentloaded');
+  await extension.anchorPage.bringToFront();
+  const [pageD] = await Promise.all([extension.context.waitForEvent('page'), extension.anchorPage.click('#open-d')]);
+  await pageD.waitForLoadState('domcontentloaded');
+
+  // Ensure A, B, C, D are ordered with D at the rightmost position of the window
+  await extension.serviceWorker.evaluate(async ({ urlA, urlB, urlC, urlD }) => {
+    const tabs = await chrome.tabs.query({ currentWindow: true });
+    const urls = [urlA, urlB, urlC, urlD];
+    const startIndex = tabs.length - urls.length;
+    for (let offset = 0; offset < urls.length; offset += 1) {
+      const match = tabs.find(tab => tab.url === urls[offset]);
+      if (match) await chrome.tabs.move(match.id, { index: startIndex + offset });
+    }
+  }, { urlA, urlB, urlC, urlD });
+
+  await pageD.bringToFront();
+  await expect.poll(() => activeTabUrl(extension)).toBe(urlD);
+
+  await pageD.close();
+  await expect.poll(() => activeTabUrl(extension)).toBe(urlC);
+});

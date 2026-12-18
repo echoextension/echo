@@ -7,6 +7,7 @@
     const messages = options.messages;
     const onTabRemoved = options.onTabRemoved || (() => Promise.resolve());
 
+    const TABS_CACHE_SESSION_KEY = 'echoTabsCacheByWindow';
     let isRightMouseDown = false;
     const insertStateByWindow = new Map();
     const extensionCreatedTabs = new Set();
@@ -15,6 +16,48 @@
     const tabsCacheByWindow = new Map();
     const pendingActivationChecks = new Map();
     const removalTransactions = new Map();
+    let sessionRestorePromise = null;
+
+    function persistTabsCache() {
+      const sessionStorage = chromeApi.storage?.session;
+      if (!sessionStorage?.set) return;
+      const snapshot = {};
+      for (const [windowId, cache] of tabsCacheByWindow.entries()) {
+        snapshot[String(windowId)] = {
+          tabs: [...cache.tabs],
+          activeTabId: cache.activeTabId ?? null,
+          lastActiveTabId: cache.lastActiveTabId ?? null
+        };
+      }
+      Promise.resolve(sessionStorage.set({ [TABS_CACHE_SESSION_KEY]: snapshot })).catch(() => {});
+    }
+
+    async function restoreTabsCacheFromSession() {
+      const sessionStorage = chromeApi.storage?.session;
+      if (!sessionStorage?.get) return;
+      if (!sessionRestorePromise) {
+        sessionRestorePromise = Promise.resolve(sessionStorage.get(TABS_CACHE_SESSION_KEY))
+          .then(result => {
+            const snapshot = result?.[TABS_CACHE_SESSION_KEY];
+            if (!snapshot || typeof snapshot !== 'object') return;
+            for (const [rawWindowId, entry] of Object.entries(snapshot)) {
+              const windowId = Number(rawWindowId);
+              if (!Number.isFinite(windowId) || tabsCacheByWindow.has(windowId)) continue;
+              if (!entry || !Array.isArray(entry.tabs)) continue;
+              tabsCacheByWindow.set(windowId, {
+                tabs: entry.tabs.filter(id => typeof id === 'number'),
+                activeTabId: typeof entry.activeTabId === 'number' ? entry.activeTabId : null,
+                lastActiveTabId: typeof entry.lastActiveTabId === 'number' ? entry.lastActiveTabId : null
+              });
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            sessionRestorePromise = null;
+          });
+      }
+      await sessionRestorePromise;
+    }
 
     function getInsertState(windowId) {
       if (!insertStateByWindow.has(windowId)) {
@@ -192,12 +235,14 @@
     async function initWindowCache(windowId) {
       try {
         const tabs = (await chromeApi.tabs.query({ windowId })).sort((left, right) => left.index - right.index);
+        if (removalTransactions.has(windowId)) return;
         const activeTab = tabs.find(tab => tab.active);
         tabsCacheByWindow.set(windowId, {
           tabs: tabs.map(tab => tab.id),
           activeTabId: activeTab?.id ?? null,
           lastActiveTabId: null
         });
+        persistTabsCache();
       } catch (error) {
         console.error('Init window cache error:', error);
       }
@@ -222,14 +267,19 @@
       }
 
       const cache = tabsCacheByWindow.get(tab.windowId);
-      if (cache) cache.tabs.splice(tab.index, 0, tab.id);
-      else void initWindowCache(tab.windowId);
+      if (cache) {
+        cache.tabs.splice(tab.index, 0, tab.id);
+        persistTabsCache();
+      } else {
+        void initWindowCache(tab.windowId);
+      }
     }
 
     function classifyActivation(tabId, windowId, cache) {
       const previousTabId = cache.activeTabId;
       cache.activeTabId = tabId;
       cache.lastActiveTabId = null;
+      persistTabsCache();
       if (previousTabId === null) return;
 
       const token = {};
@@ -240,6 +290,7 @@
         const pending = pendingActivationChecks.get(windowId);
         if (pending?.token !== token || cache.activeTabId !== tabId) return;
         cache.lastActiveTabId = previousTabStillExists ? null : previousTabId;
+        persistTabsCache();
       })().finally(() => {
         if (pendingActivationChecks.get(windowId)?.token === token) {
           pendingActivationChecks.delete(windowId);
@@ -286,6 +337,7 @@
       }
       cache.tabs.splice(fromIndex, 1);
       cache.tabs.splice(toIndex, 0, tabId);
+      persistTabsCache();
     }
 
     function handleTabDetached(tabId, { oldWindowId }) {
@@ -294,12 +346,17 @@
       const index = cache.tabs.indexOf(tabId);
       if (index !== -1) cache.tabs.splice(index, 1);
       if (cache.activeTabId === tabId) cache.activeTabId = null;
+      persistTabsCache();
     }
 
     async function handleTabAttached(tabId, { newWindowId, newPosition }) {
       const cache = tabsCacheByWindow.get(newWindowId);
-      if (cache) cache.tabs.splice(newPosition, 0, tabId);
-      else await initWindowCache(newWindowId);
+      if (cache) {
+        cache.tabs.splice(newPosition, 0, tabId);
+        persistTabsCache();
+      } else {
+        await initWindowCache(newWindowId);
+      }
     }
 
     function releaseRemoval(windowId, token, delay) {
@@ -310,6 +367,15 @@
 
     async function handleTabRemoved(tabId, removeInfo) {
       const { windowId, isWindowClosing } = removeInfo;
+      let removalToken = null;
+      if (!isWindowClosing) {
+        removalToken = {};
+        removalTransactions.set(windowId, removalToken);
+      }
+      const release = delay => {
+        if (removalToken) releaseRemoval(windowId, removalToken, delay);
+      };
+
       try {
         await onTabRemoved(tabId);
       } catch (error) {
@@ -319,12 +385,13 @@
         tabsCacheByWindow.delete(windowId);
         insertStateByWindow.delete(windowId);
         creationQueueByWindow.delete(windowId);
+        persistTabsCache();
         return;
       }
 
-      const removalToken = {};
-      removalTransactions.set(windowId, removalToken);
-      const release = delay => releaseRemoval(windowId, removalToken, delay);
+      if (!tabsCacheByWindow.has(windowId)) {
+        await restoreTabsCacheFromSession();
+      }
       const cache = tabsCacheByWindow.get(windowId);
       if (!cache) {
         release(100);
@@ -362,31 +429,35 @@
           const [activeTab] = await chromeApi.tabs.query({ windowId, active: true });
           if (activeTab) cache.activeTabId = activeTab.id;
         } catch {}
+        persistTabsCache();
         release(100);
         return;
       }
       if (!wasActive || !cache.tabs.length) {
-        release(100);
-        return;
-      }
-      if (closedIndex >= cache.tabs.length) {
-        cache.activeTabId = cache.tabs.at(-1);
+        persistTabsCache();
         release(100);
         return;
       }
       if (closedIndex === 0) {
-        cache.activeTabId = cache.tabs[0];
+        try {
+          const [activeTab] = await chromeApi.tabs.query({ windowId, active: true });
+          cache.activeTabId = activeTab?.id ?? cache.tabs[0];
+        } catch {
+          cache.activeTabId = cache.tabs[0];
+        }
+        persistTabsCache();
         release(100);
         return;
       }
 
-      const leftTabId = cache.tabs[closedIndex - 1];
+      const leftTabId = cache.tabs[Math.min(closedIndex - 1, cache.tabs.length - 1)];
       try {
         await chromeApi.tabs.update(leftTabId, { active: true });
         cache.activeTabId = leftTabId;
       } catch (error) {
         console.error('Activate left tab error:', error);
       } finally {
+        persistTabsCache();
         release(50);
       }
     }
@@ -400,6 +471,7 @@
       for (const token of pendingExtensionCreations) {
         if (token.windowId === windowId) pendingExtensionCreations.delete(token);
       }
+      persistTabsCache();
     }
 
     function isInjectablePage(url) {

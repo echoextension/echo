@@ -523,4 +523,55 @@ describe('background tab behavior', () => {
     expect(chrome.__testing.snapshotTabs(1).find((tab) => tab.active)?.id).toBe(1);
     expect(chrome.__testing.snapshotTabs(2).find((tab) => tab.active)?.id).toBe(9);
   });
+
+  it('explicitly activates the left tab when closing the rightmost tab whose opener is farther left', async () => {
+    const chrome = await loadBackground({
+      tabs: [
+        { id: 1, windowId: 1, index: 0, active: false, url: 'https://a.example/' },
+        { id: 2, windowId: 1, index: 1, active: false, url: 'https://b.example/' },
+        { id: 3, windowId: 1, index: 2, active: false, url: 'https://c.example/' },
+        { id: 4, windowId: 1, index: 3, active: true, openerTabId: 1, url: 'https://d.example/' }
+      ]
+    });
+
+    // Simulate Chromium/Edge native opener fallback jumping from D(4) back to A(1)
+    chrome.__testing.activateTab(1);
+    await chrome.tabs.remove(4);
+    await flushAsyncWork();
+
+    expect(chrome.__testing.snapshotTabs().find((tab) => tab.active)?.id).toBe(3);
+  });
+
+  it('restores tab cache from session storage on cold service worker wake-up during tab removal', async () => {
+    const chrome = createFakeChrome({
+      currentWindowId: 1,
+      tabs: [
+        { id: 1, windowId: 1, index: 0, active: true, url: 'https://a.example/' },
+        { id: 2, windowId: 1, index: 1, active: false, url: 'https://b.example/' },
+        { id: 3, windowId: 1, index: 2, active: false, url: 'https://c.example/' }
+      ],
+      storage: {
+        sync: { closeTabActivate: 'left' },
+        session: {
+          echoTabsCacheByWindow: {
+            1: { tabs: [1, 2, 3, 4], activeTabId: 4, lastActiveTabId: null }
+          }
+        }
+      }
+    });
+    // Delay windows.getAll so cold-start initAllWindowsCache has not completed before onRemoved fires
+    let releaseWindows;
+    const windowsGate = new Promise((resolve) => { releaseWindows = resolve; });
+    const originalGetAll = chrome.windows.getAll.bind(chrome.windows);
+    chrome.windows.getAll = () => windowsGate.then(() => originalGetAll());
+
+    await executeWorkerScript(chrome, 'background.js', {});
+
+    await chrome.tabs.onRemoved.emitAsync(4, { windowId: 1, isWindowClosing: false });
+    await flushAsyncWork();
+    releaseWindows();
+    await flushAsyncWork();
+
+    expect(chrome.__testing.snapshotTabs().find((tab) => tab.active)?.id).toBe(3);
+  });
 });
