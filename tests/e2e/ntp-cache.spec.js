@@ -131,6 +131,10 @@ for (const pinDuringDownload of [false, true]) {
     const imageGate = new Promise(resolve => { releaseImage = resolve; });
     const pageErrors = [];
     anchorPage.on('pageerror', error => pageErrors.push(error.message));
+    await context.route('**/website/wallpaper-data.json', route => route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify([cached])
+    }));
     await context.route('https://**/*', route => route.abort('internetdisconnected'));
     await context.route(BING_API_PATTERN, async route => {
       apiRequested = true;

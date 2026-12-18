@@ -203,12 +203,20 @@ test('activates C rather than opener A when closing rightmost tab D in A-B-C-D',
   await extension.serviceWorker.evaluate(async ({ urlA, urlB, urlC, urlD }) => {
     const tabs = await chrome.tabs.query({ currentWindow: true });
     const urls = [urlA, urlB, urlC, urlD];
-    const startIndex = tabs.length - urls.length;
+    const others = tabs.filter(tab => !urls.includes(tab.url));
+    for (let index = 0; index < others.length; index += 1) {
+      await chrome.tabs.move(others[index].id, { index });
+    }
     for (let offset = 0; offset < urls.length; offset += 1) {
       const match = tabs.find(tab => tab.url === urls[offset]);
-      if (match) await chrome.tabs.move(match.id, { index: startIndex + offset });
+      if (match) await chrome.tabs.move(match.id, { index: others.length + offset });
     }
   }, { urlA, urlB, urlC, urlD });
+
+  await expect.poll(async () => {
+    const tabs = (await extension.queryTabs()).sort((l, r) => l.index - r.index);
+    return tabs.slice(-4).map(tab => tab.url);
+  }).toEqual([urlA, urlB, urlC, urlD]);
 
   await pageD.bringToFront();
   await expect.poll(() => activeTabUrl(extension)).toBe(urlD);
