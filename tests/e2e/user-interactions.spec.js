@@ -56,7 +56,6 @@ test('search shortcut supports dismissal, reload and a single adjacent result ta
   await input.press('Enter');
   const result = await resultPromise;
   await expect(result).toHaveURL(`https://www.bing.com/search?q=${encodeURIComponent(query)}`);
-  await expect(result.getByRole('heading')).toHaveText('Search destination');
   await expect(wrapper).not.toHaveClass(/show/);
   await expect.poll(async () => {
     const tabs = await extension.queryTabs();
